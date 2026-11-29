@@ -71,6 +71,10 @@ The invoice file needs an invoice number, customer, due date and amount; issue d
 - Accounting packages (QuickBooks, Xero, ERPNext and others) produce this report from their own ledger; this tool is for people who only have exports. Not run.
 - A GitHub search on 2026-11-29 for accounts-receivable aging found mostly dashboards, SQL notebooks and small scripts with little or no use; none was run.
 
+## Prefer a ready-made spreadsheet?
+
+If you would rather fill in a spreadsheet than run a script, the paid *Invoice & Payment Reconciliation Workbook* matches bank payments to invoices and shows paid, partly paid, overdue and unapplied cash, with an aging view: [purkat.gumroad.com/l/bxrtlz](https://purkat.gumroad.com/l/bxrtlz) ($5.99). It was built and tested in LibreOffice and has not yet been opened in real Excel or Google Sheets; it uses `MAXIFS` (needs Excel 2019/365 or LibreOffice). This tool is free and complete without it.
+
 ## Develop
 
 ```bash
