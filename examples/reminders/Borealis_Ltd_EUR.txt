@@ -1,0 +1,13 @@
+Subject: Overdue invoices - Borealis Ltd
+
+Dear Borealis Ltd,
+
+Our records show that the following invoices were still open on 2027-03-31:
+
+- INV-008: due 2027-01-09, 81 days overdue, open 1800.00
+
+Total overdue: 1800.00 EUR
+
+If you have already paid, please ignore this note and send us the payment date. If something is wrong with an invoice, tell us which one and why.
+
+Kind regards

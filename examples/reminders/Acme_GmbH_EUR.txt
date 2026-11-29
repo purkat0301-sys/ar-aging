@@ -1,0 +1,15 @@
+Subject: Overdue invoices - Acme GmbH
+
+Dear Acme GmbH,
+
+Our records show that the following invoices were still open on 2027-03-31:
+
+- INV-005: due 2026-12-01, 120 days overdue, open 99.99
+- INV-001: due 2027-02-04, 55 days overdue, open 800.00
+- INV-002: due 2027-03-12, 19 days overdue, open 800.50
+
+Total overdue: 1700.49 EUR
+
+If you have already paid, please ignore this note and send us the payment date. If something is wrong with an invoice, tell us which one and why.
+
+Kind regards
