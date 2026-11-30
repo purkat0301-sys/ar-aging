@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ar-aging"
-version = "0.1.0"
+version = "0.2.0"
 description = "Accounts-receivable aging from an invoice CSV and a payments CSV: buckets per customer as of any date, an Excel workbook with live formulas, and reminder drafts. Zero dependencies."
 readme = "README.md"
 license = { file = "LICENSE" }

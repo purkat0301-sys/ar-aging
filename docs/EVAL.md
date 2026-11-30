@@ -28,6 +28,16 @@ The ledger is written as ISO dates with commas, as `dd.mm.yyyy` dates with semic
 ledgers: 1000 (seed 21); ledgers where the three dialects give different reports: 0
 ```
 
+## 4. Oldest-first allocation of unapplied cash (added in 0.2.0)
+
+Each random ledger gets up to six payments with a customer but no invoice number (random dates around the as-of date, ASCII names sometimes in capitals). The tool loads them and runs `--allocate oldest`. Independently, SQLite computes for every open invoice the running total of earlier open invoices of the same customer and currency (`sum(...) over (partition by customer, currency order by due, issue, invoice)`), and allocates `max(0, min(open, pool - running_total))`, where the pool is the customer's unapplied cash dated up to the as-of date. Every invoice's open amount and every customer's left-over cash must match in integer cents.
+
+```
+ledgers: 20000 (seed 31), 16201 with cash allocated; ledgers where open amounts or remaining unapplied cash differ from SQLite: 0
+```
+
+Seeds 1, 2 and 7 were used during development (0 differences once a name-folding mismatch in the harness itself was fixed: SQLite's `lower()` only folds ASCII letters). Seed 31 was run once for the number above. Sensitivity: ordering by issue date instead of due date was flagged in 192 of 1,000 ledgers, and allowing cash onto invoices issued after the as-of date in 34 of 1,000. Both changes were reverted. The two engines share the rule "oldest due date first, ties by issue date then invoice number", so this checks the arithmetic and filtering, not whether that rule matches your company's practice.
+
 ## Does the harness detect a wrong rule?
 
 As a sensitivity check, one boundary in the code was changed on purpose (`days <= edge` became `days < edge`) and sections 2 and 1 were re-run. The change was then reverted.

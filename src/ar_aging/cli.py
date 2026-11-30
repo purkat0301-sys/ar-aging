@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import InputError, age, load, parse_edges
+from .core import InputError, age, allocate_oldest, load, parse_edges
 from .report import detail_table, reminders, table, to_csv, to_json, to_md, workbook
 from .xlsxw import write_xlsx
 
@@ -28,6 +28,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--date-format", metavar="FMT", help="strptime format of the dates, for example %%d.%%m.%%Y (default ISO)")
     p.add_argument("--decimal-comma", action="store_true", help="amounts like 1.234,56")
     p.add_argument("--map", action="append", default=[], metavar="FIELD=COLUMN", help="name a column, for example customer=Client or payments.invoice=Ref")
+    p.add_argument("--allocate", choices=["none", "oldest"], default="none",
+                   help="payments with no invoice number but a customer: keep as unapplied cash (none, default) "
+                        "or apply to that customer's oldest open invoices first (oldest)")
     p.add_argument("--include-zero", action="store_true", help="also list invoices with nothing open")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -46,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
             mapping[k.strip()] = v.strip()
         read = lambda p: p.read_text(encoding="utf-8-sig", errors="replace")
         ledger = load(read(a.invoices), read(a.payments) if a.payments else None, as_of, date_format=a.date_format, decimal_comma=a.decimal_comma, mapping=mapping)
+        if a.allocate == "oldest":
+            allocate_oldest(ledger, as_of)
         items = age(ledger, as_of, edges, a.by, a.include_zero)
         if a.reminders and a.by != "due":
             raise InputError("--reminders needs --by due")
@@ -63,9 +68,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {a.out}", file=sys.stderr)
         text = None
     elif a.format == "json":
-        text = to_json(items, edges, as_of, a.by, ledger.warnings)
+        text = to_json(items, edges, as_of, a.by, ledger.warnings, ledger)
     else:
-        header, rows = detail_table(items, edges) if a.detail else table(items, edges)
+        header, rows = detail_table(items, edges) if a.detail else table(items, edges, ledger)
         text = to_csv(header, rows) if a.format == "csv" else f"Aging as of {as_of.isoformat()} (age counted from the {a.by} date)\n\n" + to_md(header, rows) + "\n"
     if text is not None:
         if a.out:
@@ -73,6 +78,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(text)
     if a.reminders:
+        for (c, folded), amt in ledger.unapplied_by_customer().items():
+            who = next(u.customer for u in ledger.unapplied if u.currency == c and u.customer.casefold() == folded)
+            money_text = f"{amt:.2f} {c}" if c else f"{amt:.2f}"
+            print(f"warning: {who} has {money_text} of unapplied payments; check before sending a reminder "
+                  "(or use --allocate oldest)", file=sys.stderr)
         try:
             files = reminders(items, as_of, template)
             a.reminders.mkdir(parents=True, exist_ok=True)

@@ -29,8 +29,11 @@ def cur(c: str) -> str:
     return c or "-"
 
 
-def groups(items: list[Item], n: int) -> list[tuple[str, str, list[Decimal]]]:
-    """(currency, customer, amounts per bucket); customers are matched ignoring case, like a spreadsheet does."""
+def groups(items: list[Item], n: int, extra: dict[tuple[str, str], str] | None = None) -> list[tuple[str, str, list[Decimal]]]:
+    """(currency, customer, amounts per bucket); customers are matched ignoring case, like a spreadsheet does.
+
+    `extra` maps (currency, casefolded customer) -> spelling for customers that must get a row even
+    without open invoices (customers with unapplied cash)."""
     spellings: dict[tuple[str, str], set[str]] = {}
     sums: dict[tuple[str, str], list[Decimal]] = {}
     for it in items:
@@ -38,6 +41,9 @@ def groups(items: list[Item], n: int) -> list[tuple[str, str, list[Decimal]]]:
         spellings.setdefault(key, set()).add(it.inv.customer)
         row = sums.setdefault(key, [Decimal(0)] * n)
         row[it.bucket] = row[it.bucket] + it.inv.open
+    for key, name in (extra or {}).items():
+        spellings.setdefault(key, set()).add(name)
+        sums.setdefault(key, [Decimal(0)] * n)
     return [(k[0], min(spellings[k]), v) for k, v in sorted(sums.items(), key=lambda kv: (kv[0][0], kv[0][1]))]
 
 
@@ -45,19 +51,41 @@ def money(d: Decimal) -> str:
     return f"{d:.2f}"
 
 
-def table(items: list[Item], edges: list[int]) -> tuple[list[str], list[list[str]]]:
+def unapplied_rows(ledger: Ledger | None) -> tuple[dict[tuple[str, str], Decimal], dict[tuple[str, str], str]]:
+    """Unapplied cash per (currency, casefolded customer), and a spelling for each."""
+    if ledger is None:
+        return {}, {}
+    amounts = ledger.unapplied_by_customer()
+    names = {}
+    for u in ledger.unapplied:
+        names.setdefault((u.currency, u.customer.casefold()), u.customer)
+    return amounts, {k: names[k] for k in amounts}
+
+
+def table(items: list[Item], edges: list[int], ledger: Ledger | None = None) -> tuple[list[str], list[list[str]]]:
+    """Summary per customer. With unapplied cash in `ledger`, adds `unapplied` (as a negative amount) and `net`."""
     labs = labels(edges)
-    header = ["customer", "currency"] + labs + ["total", "overdue"]
+    unapplied, names = unapplied_rows(ledger)
+    show = bool(unapplied)
+    header = ["customer", "currency"] + labs + ["total", "overdue"] + (["unapplied", "net"] if show else [])
     rows = []
     totals: dict[str, list[Decimal]] = {}
-    for c, name, amounts in groups(items, len(labs)):
+    width = len(labs) + (4 if show else 2)
+    for c, name, amounts in groups(items, len(labs), names):
         tot = sum(amounts, Decimal(0))
-        rows.append([name, cur(c)] + [money(a) for a in amounts] + [money(tot), money(tot - amounts[0])])
-        t = totals.setdefault(c, [Decimal(0)] * (len(labs) + 2))
+        row = [name, cur(c)] + [money(a) for a in amounts] + [money(tot), money(tot - amounts[0])]
+        un = -unapplied.get((c, name.casefold()), Decimal(0))
+        if show:
+            row += [money(un), money(tot + un)]
+        rows.append(row)
+        t = totals.setdefault(c, [Decimal(0)] * width)
         for i, a in enumerate(amounts):
             t[i] += a
         t[len(labs)] += tot
         t[len(labs) + 1] += tot - amounts[0]
+        if show:
+            t[len(labs) + 2] += un
+            t[len(labs) + 3] += tot + un
     for c, t in totals.items():
         rows.append(["TOTAL", cur(c)] + [money(a) for a in t])
     return header, rows
@@ -67,6 +95,10 @@ def detail_table(items: list[Item], edges: list[int]) -> tuple[list[str], list[l
     labs = labels(edges)
     header = ["invoice", "customer", "currency", "issue_date", "due_date", "amount", "paid", "open", "days", "bucket"]
     rows = [[i.inv.invoice, i.inv.customer, cur(i.inv.currency), i.inv.issue.isoformat(), i.inv.due.isoformat(), money(i.inv.amount), money(i.inv.paid), money(i.inv.open), str(i.days), labs[i.bucket]] for i in items]
+    if any(i.inv.allocated for i in items):
+        header.append("allocated")
+        for r, i in zip(rows, items):
+            r.append(money(i.inv.allocated))
     return header, rows
 
 
@@ -84,13 +116,26 @@ def to_md(header: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
-def to_json(items: list[Item], edges: list[int], as_of: dt.date, by: str, warnings: list[str]) -> str:
+def to_json(items: list[Item], edges: list[int], as_of: dt.date, by: str, warnings: list[str], ledger: Ledger | None = None) -> str:
     labs = labels(edges)
-    return json.dumps({
+    unapplied, names = unapplied_rows(ledger)
+    customers = []
+    for c, n, amts in groups(items, len(labs), names):
+        row = {"customer": n, "currency": c, "buckets": {l: money(a) for l, a in zip(labs, amts)}, "total": money(sum(amts, Decimal(0)))}
+        if unapplied:
+            un = unapplied.get((c, n.casefold()), Decimal(0))
+            row["unapplied"] = money(-un)
+            row["net"] = money(sum(amts, Decimal(0)) - un)
+        customers.append(row)
+    out = {
         "as_of": as_of.isoformat(), "age_from": by, "buckets": labs, "warnings": warnings,
-        "customers": [{"customer": n, "currency": c, "buckets": {l: money(a) for l, a in zip(labs, amts)}, "total": money(sum(amts, Decimal(0)))} for c, n, amts in groups(items, len(labs))],
-        "invoices": [{"invoice": i.inv.invoice, "customer": i.inv.customer, "currency": i.inv.currency, "issue_date": i.inv.issue.isoformat(), "due_date": i.inv.due.isoformat(), "amount": money(i.inv.amount), "paid": money(i.inv.paid), "open": money(i.inv.open), "days": i.days, "bucket": labs[i.bucket]} for i in items],
-    }, indent=2) + "\n"
+        "customers": customers,
+        "invoices": [{"invoice": i.inv.invoice, "customer": i.inv.customer, "currency": i.inv.currency, "issue_date": i.inv.issue.isoformat(), "due_date": i.inv.due.isoformat(), "amount": money(i.inv.amount), "paid": money(i.inv.paid), "open": money(i.inv.open), "days": i.days, "bucket": labs[i.bucket]} | ({"allocated": money(i.inv.allocated)} if i.inv.allocated else {}) for i in items],
+    }
+    if ledger is not None and ledger.unapplied:
+        out["unapplied_payments"] = [{"customer": u.customer, "currency": u.currency, "date": u.date.isoformat() if u.date else None,
+                                      "received": money(u.received), "unapplied": money(u.amount), "payments_line": u.line} for u in ledger.unapplied]
+    return json.dumps(out, indent=2) + "\n"
 
 
 def serial(d: dt.date) -> int:

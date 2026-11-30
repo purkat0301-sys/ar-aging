@@ -1,7 +1,9 @@
 """Accounts-receivable aging.
 
 Open amount of an invoice = amount - payments dated on or before the as-of date.
-Invoices issued after the as-of date are left out. The age is as_of - due_date ("due") or as_of - issue_date ("issue").
+Invoices issued after the as-of date are left out.
+A payment with no (or an unknown) invoice number but a customer is unapplied cash for that customer;
+with allocate="oldest" it is applied to the customer's oldest open invoices in the same currency. The age is as_of - due_date ("due") or as_of - issue_date ("issue").
 Money is handled with Decimal and never mixed across currencies.
 """
 
@@ -26,6 +28,8 @@ PAY_ALIASES = {
     "invoice": ["invoice", "invoice_no", "invoice_number", "number", "id", "doc", "document"],
     "date": ["date", "paid_on", "payment_date", "received"],
     "amount": ["amount", "paid", "payment", "received_amount"],
+    "customer": ["customer", "client", "name", "payer", "debtor"],
+    "currency": ["currency", "ccy", "cur"],
 }
 
 
@@ -90,6 +94,7 @@ class Invoice:
     amount: Decimal
     paid: Decimal = Decimal(0)
     line: int = 0
+    allocated: Decimal = Decimal(0)  # part of `paid` that came from unapplied cash (allocate="oldest")
 
     @property
     def open(self) -> Decimal:
@@ -97,9 +102,29 @@ class Invoice:
 
 
 @dataclass
+class Unapplied:
+    customer: str
+    currency: str
+    amount: Decimal          # still unapplied
+    received: Decimal        # as received
+    date: dt.date | None
+    line: int
+
+
+@dataclass
 class Ledger:
     invoices: list[Invoice] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    unapplied: list[Unapplied] = field(default_factory=list)
+
+    def unapplied_by_customer(self) -> dict[tuple[str, str], Decimal]:
+        """(currency, casefolded customer) -> unapplied amount still open."""
+        out: dict[tuple[str, str], Decimal] = {}
+        for u in self.unapplied:
+            if u.amount:
+                key = (u.currency, u.customer.casefold())
+                out[key] = out.get(key, Decimal(0)) + u.amount
+        return out
 
 
 def read_rows(text: str) -> tuple[list[str], list[list[str]]]:
@@ -148,15 +173,51 @@ def load(invoices_text: str, payments_text: str | None = None, as_of: dt.date | 
                 when = parse_date(pcell("date"), date_format) if pcell("date") else None
             except InputError as exc:
                 raise InputError(f"payments line {n}: {exc}") from None
-            inv = by_id.get(pcell("invoice"))
-            if inv is None:
-                ledger.warnings.append(f"payments line {n}: invoice {pcell('invoice')!r} is not in the invoice file; payment of {amt} ignored")
-                continue
             if as_of is not None and when is not None and when > as_of:
                 continue  # not yet received on the as-of date
+            inv = by_id.get(pcell("invoice"))
+            if inv is None:
+                who = pcell("customer")
+                if not who:
+                    what = f"invoice {pcell('invoice')!r} is not in the invoice file" if pcell("invoice") else "no invoice number and no customer"
+                    ledger.warnings.append(f"payments line {n}: {what}; payment of {amt} ignored")
+                    continue
+                ccy = pcell("currency").upper()
+                if not ccy:
+                    known = {i.currency for i in by_id.values() if i.customer.casefold() == who.casefold()}
+                    if len(known) == 1:
+                        ccy = known.pop()
+                    elif known:
+                        ledger.warnings.append(f"payments line {n}: {who} has invoices in {', '.join(sorted(known))}; add a currency column; payment of {amt} ignored")
+                        continue
+                if pcell("invoice"):
+                    ledger.warnings.append(f"payments line {n}: invoice {pcell('invoice')!r} is not in the invoice file; {amt} kept as unapplied cash of {who}")
+                ledger.unapplied.append(Unapplied(who, ccy, amt, amt, when, n))
+                continue
             inv.paid += amt
     ledger.invoices = list(by_id.values())
     return ledger
+
+
+def allocate_oldest(ledger: Ledger, as_of: dt.date) -> None:
+    """Apply each customer's unapplied cash to their open invoices, oldest due date first.
+
+    Only invoices issued on or before as_of with a positive open amount, in the same currency
+    and for the same customer (ignoring case), receive cash. What is left stays unapplied.
+    """
+    for u in sorted(ledger.unapplied, key=lambda u: (u.date or dt.date.min, u.line)):
+        if u.amount <= 0:
+            continue
+        targets = sorted((i for i in ledger.invoices if i.customer.casefold() == u.customer.casefold()
+                          and i.currency == u.currency and i.issue <= as_of and i.open > 0),
+                         key=lambda i: (i.due, i.issue, i.invoice))
+        for inv in targets:
+            if u.amount <= 0:
+                break
+            take = min(inv.open, u.amount)
+            inv.paid += take
+            inv.allocated += take
+            u.amount -= take
 
 
 # ---- aging ------------------------------------------------------------------------------------

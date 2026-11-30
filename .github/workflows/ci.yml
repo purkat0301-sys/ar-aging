@@ -28,3 +28,7 @@ jobs:
           ar-aging examples/invoices.csv --payments examples/payments.csv --as-of 2027-03-31 --reminders /tmp/drafts > /dev/null
           diff -r /tmp/drafts examples/reminders
           if ar-aging examples/invoices.csv --buckets 60,30; then echo 'expected a failure'; exit 1; fi
+          ar-aging examples/invoices.csv --payments examples/payments_unapplied.csv --as-of 2027-03-31 | diff - examples/summary_unapplied.md
+          ar-aging examples/invoices.csv --payments examples/payments_unapplied.csv --as-of 2027-03-31 --allocate oldest | diff - examples/summary_allocated.md
+      - name: allocation agrees with SQLite
+        run: python eval/run_eval.py allocation --seed 7 --n 300
