@@ -3,6 +3,7 @@
   python eval/run_eval.py workbooks --seed 1 --n 200     LibreOffice recalculates the workbook; compare every cell
   python eval/run_eval.py sql --seed 1 --n 2000           SQLite (julianday + CASE) recomputes the buckets from the raw rows
   python eval/run_eval.py dialects --seed 1 --n 300       the same ledger in three CSV dialects must give the same report
+  python eval/run_eval.py allocation --seed 1 --n 2000    SQLite window functions recompute oldest-first allocation of unapplied cash
 
 Nothing is labelled by hand. Only counts are printed.
 """
@@ -24,7 +25,7 @@ from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from ar_aging.core import age, load  # noqa: E402
+from ar_aging.core import age, allocate_oldest, load  # noqa: E402
 from ar_aging.report import groups, labels, serial, to_csv, table, workbook  # noqa: E402
 from ar_aging.xlsxw import write_xlsx  # noqa: E402
 
@@ -219,17 +220,82 @@ def cmd_dialects(a) -> int:
     return 0 if not bad else 1
 
 
+def cmd_allocation(a) -> int:
+    rnd = random.Random(a.seed)
+    bad = total = allocated_any = 0
+    for i in range(a.n):
+        as_of, edges, by, invs, pays = gen(rnd)
+        unapplied = []
+        for _ in range(rnd.randint(0, 6)):
+            r = rnd.choice(invs)
+            when = as_of + dt.timedelta(days=rnd.randint(-120, 30))
+            # case variants only for ASCII names: SQLite's lower() folds ASCII letters only
+            name = rnd.choice([r[1], r[1].upper()]) if r[1].isascii() else r[1]
+            unapplied.append([name, r[5], when, Decimal(rnd.randint(1, 3000000)) / 100])
+        inv_text, _ = csv_text(invs, [], "iso")
+        p = io.StringIO()
+        w = csv.writer(p, lineterminator="\n")
+        w.writerow(["invoice", "customer", "currency", "date", "amount"])
+        for r in pays:
+            w.writerow([r[0], "", "", r[1].isoformat(), f"{r[2]:.2f}"])
+        for cust, ccy, when, amt in unapplied:
+            w.writerow(["", cust, ccy, when.isoformat(), f"{amt:.2f}"])
+        led = load(inv_text, p.getvalue(), as_of)
+        allocate_oldest(led, as_of)
+        mine_open = {inv.invoice: int(inv.open * 100) for inv in led.invoices if inv.issue <= as_of}
+        fold = lambda t: "".join(ch.lower() if ch.isascii() else ch for ch in t)  # same as SQLite lower()
+        mine_left = {(u.currency, fold(u.customer)): 0 for u in led.unapplied}
+        for u in led.unapplied:
+            mine_left[(u.currency, fold(u.customer))] += int(u.amount * 100)
+        db = sqlite3.connect(":memory:")
+        db.execute("create table inv(id text, cust text, ccy text, issue text, due text, cents integer)")
+        db.execute("create table pay(id text, day text, cents integer)")
+        db.execute("create table una(cust text, ccy text, day text, cents integer)")
+        db.executemany("insert into inv values (?,?,?,?,?,?)", [(r[0], r[1].strip(), r[5], r[2].isoformat(), r[3].isoformat(), int(r[4] * 100)) for r in invs])
+        db.executemany("insert into pay values (?,?,?)", [(r[0], r[1].isoformat(), int(r[2] * 100)) for r in pays])
+        db.executemany("insert into una values (?,?,?,?)", [(c, ccy, d.isoformat(), int(m * 100)) for c, ccy, d, m in unapplied])
+        q = """
+        with o as (
+          select i.id, lower(i.cust) as k, i.ccy, i.due, i.issue,
+                 i.cents - coalesce((select sum(p.cents) from pay p where p.id = i.id and p.day <= :asof), 0) as open_c
+          from inv i where i.issue <= :asof),
+        pool as (select lower(cust) as k, ccy, sum(cents) as u from una where day <= :asof group by 1, 2),
+        pos as (select o.*, coalesce(sum(open_c) over (partition by k, ccy order by due, issue, id
+                       rows between unbounded preceding and 1 preceding), 0) as before
+                from o where open_c > 0)
+        select o.id, o.open_c - coalesce((select max(0, min(pos.open_c, pool.u - pos.before)) from pos join pool
+                                         on pool.k = pos.k and pool.ccy = pos.ccy where pos.id = o.id), 0)
+        from o"""
+        exp_open = dict(db.execute(q, {"asof": as_of.isoformat()}).fetchall())
+        q2 = """select p.k, p.ccy, max(0, p.u - coalesce((select sum(x.open_c) from (
+                  select lower(i.cust) as k, i.ccy, i.cents - coalesce((select sum(pp.cents) from pay pp where pp.id = i.id and pp.day <= :asof), 0) as open_c
+                  from inv i where i.issue <= :asof) x where x.k = p.k and x.ccy = p.ccy and x.open_c > 0), 0))
+                from (select lower(cust) as k, ccy, sum(cents) as u from una where day <= :asof group by 1, 2) p"""
+        exp_left = {(ccy, k): v for k, ccy, v in db.execute(q2, {"asof": as_of.isoformat()}).fetchall()}
+        total += 1
+        allocated_any += any(inv.allocated for inv in led.invoices)
+        if exp_open != mine_open or exp_left != mine_left:
+            bad += 1
+            if a.show:
+                print("  e.g. ledger", i, {k: (exp_open.get(k), mine_open.get(k)) for k in exp_open if exp_open.get(k) != mine_open.get(k)},
+                      {k: (exp_left.get(k), mine_left.get(k)) for k in set(exp_left) | set(mine_left) if exp_left.get(k) != mine_left.get(k)})
+                a.show -= 1
+    print(f"ledgers: {total} (seed {a.seed}), {allocated_any} with cash allocated; ledgers where open amounts or "
+          f"remaining unapplied cash differ from SQLite: {bad}")
+    return 0 if not bad else 1
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name, n in (("workbooks", 200), ("sql", 2000), ("dialects", 300)):
+    for name, n in (("workbooks", 200), ("sql", 2000), ("dialects", 300), ("allocation", 2000)):
         s = sub.add_parser(name)
         s.add_argument("--seed", type=int, default=1)
         s.add_argument("--n", type=int, default=n)
         s.add_argument("--keep", action="store_true")
         s.add_argument("--show", type=int, default=0)
     a = p.parse_args()
-    return {"workbooks": cmd_workbooks, "sql": cmd_sql, "dialects": cmd_dialects}[a.cmd](a)
+    return {"workbooks": cmd_workbooks, "sql": cmd_sql, "dialects": cmd_dialects, "allocation": cmd_allocation}[a.cmd](a)
 
 
 if __name__ == "__main__":
